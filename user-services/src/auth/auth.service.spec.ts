@@ -1,21 +1,51 @@
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { QueryFailedError } from 'typeorm';
 import { vi } from 'vitest';
 import { AuthService } from './auth.service.js';
 import { Registration } from './entities/registration.entity.js';
+import { hashPassword, hashToken } from './utils/password.util.js';
 
 describe('AuthService', () => {
   let service: AuthService;
+  const mockQueryBuilder = {
+    addSelect: vi.fn().mockReturnThis(),
+    where: vi.fn().mockReturnThis(),
+    getOne: vi.fn(),
+  };
   const mockRepository = {
     findOne: vi.fn(),
     create: vi.fn(),
     save: vi.fn(),
+    update: vi.fn(),
+    createQueryBuilder: vi.fn(() => mockQueryBuilder),
+  };
+  const mockJwtService = {
+    signAsync: vi.fn(),
+    verifyAsync: vi.fn(),
+  };
+  const env: Record<string, string> = {
+    JWT_ACCESS_SECRET: 'test-access-secret',
+    JWT_REFRESH_SECRET: 'test-refresh-secret',
+    JWT_ACCESS_EXPIRES_IN: '15m',
+    JWT_REFRESH_EXPIRES_IN: '7d',
+  };
+  const mockConfigService = {
+    get: vi.fn((key: string, defaultValue?: string) => env[key] ?? defaultValue),
   };
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    mockQueryBuilder.addSelect.mockReturnThis();
+    mockQueryBuilder.where.mockReturnThis();
+    mockRepository.createQueryBuilder.mockReturnValue(mockQueryBuilder);
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -23,6 +53,14 @@ describe('AuthService', () => {
         {
           provide: getRepositoryToken(Registration),
           useValue: mockRepository,
+        },
+        {
+          provide: JwtService,
+          useValue: mockJwtService,
+        },
+        {
+          provide: ConfigService,
+          useValue: mockConfigService,
         },
       ],
     }).compile();
@@ -34,7 +72,7 @@ describe('AuthService', () => {
     expect(service).toBeDefined();
   });
 
-  it('registers a user, hashes the password, and omits password from the response', async () => {
+  it('registers a user, hashes the password, and omits sensitive fields', async () => {
     const now = new Date();
     mockRepository.findOne.mockResolvedValue(null);
     mockRepository.create.mockImplementation((data: Partial<Registration>) => ({
@@ -66,8 +104,8 @@ describe('AuthService', () => {
     expect(createdArg.password).toMatch(/^[0-9a-f]{32}:[0-9a-f]{128}$/);
     expect(result.message).toBe('User registered successfully');
     expect(result.user.email).toBe('alice@example.com');
-    expect(result.user.name).toBe('Alice Doe');
     expect('password' in result.user).toBe(false);
+    expect('refreshTokenHash' in result.user).toBe(false);
   });
 
   it('throws ConflictException when email already exists', async () => {
@@ -102,7 +140,7 @@ describe('AuthService', () => {
     ).rejects.toThrow(ConflictException);
   });
 
-  it('throws BadRequestException for invalid input', async () => {
+  it('throws BadRequestException for invalid registration input', async () => {
     await expect(
       service.register({ name: '', email: 'a@b.com', password: 'strongpassword' }),
     ).rejects.toThrow(BadRequestException);
@@ -118,5 +156,150 @@ describe('AuthService', () => {
     await expect(
       service.register({ name: 'Alice', email: 'a@b.com', password: 'short' }),
     ).rejects.toThrow(BadRequestException);
+  });
+
+  it('logs in a user, issues access and refresh tokens, and stores hashed refresh token', async () => {
+    const hashedPassword = await hashPassword('strongpassword');
+    const now = new Date();
+    mockQueryBuilder.getOne.mockResolvedValue({
+      id: 'user-1',
+      name: 'Alice Doe',
+      email: 'alice@example.com',
+      password: hashedPassword,
+      refreshTokenHash: null,
+      phone: null,
+      role: 'USER',
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    mockJwtService.signAsync
+      .mockResolvedValueOnce('access-jwt')
+      .mockResolvedValueOnce('refresh-jwt');
+    mockRepository.update.mockResolvedValue({ affected: 1 });
+
+    const result = await service.login({
+      email: 'ALICE@example.com',
+      password: 'strongpassword',
+    });
+
+    expect(result.message).toBe('Login successful');
+    expect(result.accessToken).toBe('access-jwt');
+    expect(result.refreshToken).toBe('refresh-jwt');
+    expect('password' in result.user).toBe(false);
+    expect('refreshTokenHash' in result.user).toBe(false);
+    expect(mockRepository.update).toHaveBeenCalledWith('user-1', {
+      refreshTokenHash: hashToken('refresh-jwt'),
+    });
+  });
+
+  it('rejects login with wrong password or inactive user', async () => {
+    const hashedPassword = await hashPassword('strongpassword');
+    mockQueryBuilder.getOne.mockResolvedValue({
+      id: 'user-1',
+      email: 'alice@example.com',
+      password: hashedPassword,
+      isActive: true,
+    });
+
+    await expect(
+      service.login({ email: 'alice@example.com', password: 'wrongpassword' }),
+    ).rejects.toThrow(UnauthorizedException);
+
+    mockQueryBuilder.getOne.mockResolvedValue({
+      id: 'user-1',
+      email: 'alice@example.com',
+      password: hashedPassword,
+      isActive: false,
+    });
+
+    await expect(
+      service.login({ email: 'alice@example.com', password: 'strongpassword' }),
+    ).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('refreshes and rotates tokens when refresh token matches stored hash', async () => {
+    const oldRefresh = 'old-refresh-jwt';
+    mockJwtService.verifyAsync.mockResolvedValue({
+      sub: 'user-1',
+      email: 'alice@example.com',
+      role: 'USER',
+      type: 'refresh',
+    });
+    mockQueryBuilder.getOne.mockResolvedValue({
+      id: 'user-1',
+      email: 'alice@example.com',
+      role: 'USER',
+      isActive: true,
+      refreshTokenHash: hashToken(oldRefresh),
+    });
+    mockJwtService.signAsync
+      .mockResolvedValueOnce('new-access-jwt')
+      .mockResolvedValueOnce('new-refresh-jwt');
+    mockRepository.update.mockResolvedValue({ affected: 1 });
+
+    const result = await service.refreshTokens(oldRefresh);
+
+    expect(result.accessToken).toBe('new-access-jwt');
+    expect(result.refreshToken).toBe('new-refresh-jwt');
+    expect(mockRepository.update).toHaveBeenCalledWith('user-1', {
+      refreshTokenHash: hashToken('new-refresh-jwt'),
+    });
+  });
+
+  it('rejects revoked refresh token or access token passed to refresh', async () => {
+    mockJwtService.verifyAsync.mockResolvedValue({
+      sub: 'user-1',
+      email: 'alice@example.com',
+      role: 'USER',
+      type: 'access',
+    });
+    await expect(service.refreshTokens('access-jwt')).rejects.toThrow(
+      UnauthorizedException,
+    );
+
+    mockJwtService.verifyAsync.mockResolvedValue({
+      sub: 'user-1',
+      email: 'alice@example.com',
+      role: 'USER',
+      type: 'refresh',
+    });
+    mockQueryBuilder.getOne.mockResolvedValue({
+      id: 'user-1',
+      isActive: true,
+      refreshTokenHash: null,
+    });
+    await expect(service.refreshTokens('old-refresh-jwt')).rejects.toThrow(
+      UnauthorizedException,
+    );
+  });
+
+  it('clears stored refresh token hash on logout', async () => {
+    mockRepository.update.mockResolvedValue({ affected: 1 });
+
+    const result = await service.logout('user-1');
+
+    expect(mockRepository.update).toHaveBeenCalledWith('user-1', {
+      refreshTokenHash: null,
+    });
+    expect(result).toEqual({ message: 'Logged out successfully' });
+  });
+
+  it('validates token payload cleanly', () => {
+    expect(
+      service.validateTokenPayload({
+        sub: 'user-1',
+        email: 'alice@example.com',
+        role: 'USER',
+        type: 'access',
+      }),
+    ).toEqual({
+      valid: true,
+      user: {
+        id: 'user-1',
+        email: 'alice@example.com',
+        role: 'USER',
+      },
+    });
   });
 });

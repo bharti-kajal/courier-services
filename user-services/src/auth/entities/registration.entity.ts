@@ -20,6 +20,9 @@ export class Registration {
   @Column({ type: 'varchar', length: 255, select: false })
   password: string;
 
+  @Column({ type: 'varchar', length: 255, nullable: true, select: false })
+  refreshTokenHash: string | null;
+
   @Column({ type: 'varchar', length: 20, nullable: true })
   phone: string | null;
 
